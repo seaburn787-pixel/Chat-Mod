@@ -23,9 +23,11 @@ Built in Rust with [egui](https://github.com/emilk/egui). Developed and tested o
   - **Repeated messages:** one person sending the same message over and over ("am i banned yet" ×3) is flagged, even with different caps, punctuation or stretched letters.
   - **Copy-paste raids:** many different people posting the same message at once is flagged too. Both have their own on/off switch and limits in Settings.
   - **Usernames** can be checked too, so a list word hidden anywhere in a name gets flagged. There's an allow list for innocent names, e.g. "Cassandra".
-- **Moderation.** 🗑 delete, ⏱ timeout and 🔨 ban appear on every message and in the Flagged panel.
+- **Moderation.** 🗑 delete, ⏱ timeout and 🔨 ban appear on every message (toggleable from the Chat header) and in the Flagged panel.
+  - Confirmation popups are on by default and can be toggled individually (Delete / Timeout / Ban) or all at once in Settings.
   - On YouTube the ☰ menu offers the same moderation options the website shows you.
   - Messages deleted by anyone on the platform side are struck through in Chat Mod as well.
+  - Every moderation action you take is logged to `mod_actions.log` along with that user's recent chat history.
 
 ## Download
 
@@ -111,11 +113,11 @@ Chat Mod asks only for permission to delete messages and to ban/timeout users. N
 
 YouTube moderation uses the same requests the website makes, signed with your browser's login cookie:
 
-1. Open youtube.com, logged in as the account that mods the channel.
-2. Press **F12**, go to the **Network** tab, and reload the page.
-3. Click the `www.youtube.com` document request, then find **Request Headers → cookie** and copy its value.
-   - In Chrome/Edge, tick **Disable cache** first, then reload with **Ctrl+Shift+R**. If a request shows "(from service worker)" it has no cookie header.
-4. Paste the value into **Settings → YouTube moderation**.
+- **Firefox (one click):** Log into youtube.com in Firefox, then click **Grab from Firefox** in **Settings → YouTube moderation**.
+- **Chrome / Edge (manual):**
+  1. Open youtube.com, logged in as the account that mods the channel.
+  2. Press **F12**, go to the **Network** tab, tick **Disable cache**, and reload with **Ctrl+Shift+R**.
+  3. Click the `www.youtube.com` document request, copy **Request Headers → cookie**, and paste it under **Or paste a cookie by hand** in **Settings → YouTube moderation**.
 
 > **That cookie is your Google login.** It's stored only on your PC, in `youtube_login.json`. **Log out** in Chat Mod deletes it. Never share that file. Logging out of YouTube in your browser also invalidates the copy Chat Mod holds.
 
@@ -128,6 +130,7 @@ YouTube moderation uses the same requests the website makes, signed with your br
 | `config.toml` | Settings and your stream list. Contains no secrets. |
 | `lists/*.txt` | Word lists. `names_ok.txt` is the username allow list. |
 | `flagged.log` | Append-only record of every flag. |
+| `mod_actions.log` | Append-only record of moderation actions you took, with each user's recent messages. |
 | `twitch_login.json` / `youtube_login.json` | Moderation logins. Created only when you log in, and deleted when you log out. **Private.** |
 
 ## Optional: official YouTube API
@@ -160,6 +163,7 @@ GitHub Actions (`.github/workflows/release.yml`) runs the tests, builds the exe 
 | `source.rs`, `source/` | YouTube (InnerTube + API), Twitch IRC, channel stream discovery |
 | `moderation.rs` | Twitch login (device flow) and Helix delete/ban |
 | `yt_mod.rs` | YouTube ☰-menu actions |
+| `firefox_cookies.rs` | One-click YouTube cookie grab from local Firefox profiles |
 | `config.rs`, `model.rs`, `sound.rs` | Settings, shared types, flag sound |
 
 **Linux (untested).** Install the build dependencies, then build normally:

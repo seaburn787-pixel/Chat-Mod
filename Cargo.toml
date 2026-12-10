@@ -1,6 +1,6 @@
 [package]
 name = "chat-mod"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "YouTube + Twitch live chat viewer that flags messages against word lists"
 
@@ -17,6 +17,7 @@ directories = "6"
 unicode-normalization = "0.1"
 chrono = "0.4"
 sha1_smol = { version = "1", features = ["std"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 # Linux display backends for the eventual Mint build (glow renderer above).
 [target.'cfg(unix)'.dependencies]

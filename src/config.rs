@@ -52,9 +52,17 @@ pub struct Config {
     pub twitch_timeout_secs: u32,
     /// 🗑 ⏱ 🔨 buttons at the start of every chat message.
     pub show_mod_buttons: bool,
+    /// Ask for confirmation before running each moderation action.
+    pub confirm_delete: bool,
+    pub confirm_timeout: bool,
+    pub confirm_ban: bool,
     /// Lists whose words are also looked for inside usernames.
     pub name_check_lists: Vec<String>,
     pub log_flagged: bool,
+    /// Append moderation actions (with the user's recent chat history) to mod_actions.log.
+    pub log_mod_actions: bool,
+    /// Hide the channel & stream chips row at the top to give chat more room.
+    pub collapse_streams: bool,
 }
 
 impl Config {
@@ -100,8 +108,13 @@ impl Default for Config {
             twitch_client_id: String::new(),
             twitch_timeout_secs: 600,
             show_mod_buttons: true,
+            confirm_delete: true,
+            confirm_timeout: true,
+            confirm_ban: true,
             name_check_lists: vec!["profanity".into()],
             log_flagged: true,
+            log_mod_actions: true,
+            collapse_streams: false,
         }
     }
 }
@@ -111,6 +124,7 @@ pub struct Paths {
     pub config_file: PathBuf,
     pub lists_dir: PathBuf,
     pub log_file: PathBuf,
+    pub mod_log_file: PathBuf,
     /// Twitch login tokens, kept out of config.toml so that file is safe to share.
     pub twitch_auth_file: PathBuf,
     /// YouTube login cookies. Effectively a Google login: never share this file.
@@ -126,6 +140,7 @@ impl Paths {
             config_file: dir.join("config.toml"),
             lists_dir: dir.join("lists"),
             log_file: dir.join("flagged.log"),
+            mod_log_file: dir.join("mod_actions.log"),
             twitch_auth_file: dir.join("twitch_login.json"),
             youtube_auth_file: dir.join("youtube_login.json"),
             dir,

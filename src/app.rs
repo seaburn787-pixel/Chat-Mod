@@ -29,6 +29,8 @@ const STOP_FILL: Color32 = Color32::from_rgb(160, 40, 48);
 /// Collapses a burst of flags into one alert.
 const SOUND_COOLDOWN: Duration = Duration::from_millis(1500);
 const MAX_FLAGGED: usize = 500;
+/// Cap on unique (stream, id, name) entries kept in memory.
+const MAX_NAMES_CHECKED: usize = 10_000;
 /// Emotes not drawn for this long are dropped from memory (re-downloaded if
 /// they scroll back into view).
 const EMOTE_KEEP: Duration = Duration::from_secs(30);
@@ -212,12 +214,18 @@ pub struct ModApp {
     yt_cookie_input: String,
     yt_checking: bool,
     yt_status: Option<String>,
+    /// Local Firefox profiles with a cookies.sqlite file; cached on startup.
+    ff_profiles: Vec<crate::firefox_cookies::FirefoxProfile>,
+    ff_selected: usize,
     /// The ⋮ actions window for one YouTube message.
     yt_menu: Option<YtMenuView>,
     /// A ⋮ action waiting for the user to confirm it.
     confirm_action: Option<PendingAction>,
     /// Timeout/ban dialog.
     punish: Option<PunishView>,
+    /// Snapshot of each in-flight mod action so we can log it (with the user's
+    /// recent chat history) once the platform responds.
+    pending_mod_logs: HashMap<(u64, String), PendingModLog>,
 
     show_settings: bool,
     show_lists: bool,
@@ -230,6 +238,7 @@ pub struct ModApp {
 impl ModApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        install_fallback_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Static images: drop the downloaded/decoded copy once it's on the GPU.
         cc.egui_ctx.options_mut(|o| o.reduce_texture_memory = true);
@@ -291,9 +300,12 @@ impl ModApp {
             yt_cookie_input: String::new(),
             yt_checking: false,
             yt_status: None,
+            ff_profiles: crate::firefox_cookies::find_profiles(),
+            ff_selected: 0,
             yt_menu: None,
             confirm_action: None,
             punish: None,
+            pending_mod_logs: HashMap::new(),
             show_settings: false,
             show_lists: false,
             editing_list: None,
@@ -351,6 +363,8 @@ impl ModApp {
                 st.status_is_error = false;
             }
         }
+        self.names_checked.clear();
+        self.flagged_names.clear();
     }
 
     fn add_stream(&mut self, ctx: &egui::Context) {
@@ -422,14 +436,25 @@ impl ModApp {
     /// Re-reads each watched channel's Live tab when it's due (or `force`).
     fn scan_channels(&mut self, ctx: &egui::Context, force: bool) {
         let every = Duration::from_secs(self.cfg.channel_rescan_secs.max(30));
-        for w in &mut self.channels {
+        for i in 0..self.channels.len() {
+            let w = &self.channels[i];
             let due = w.last_scan.is_none_or(|t| t.elapsed() >= every);
             if !w.scanning && (force || due) {
-                w.scanning = true;
-                w.last_scan = Some(Instant::now());
-                source::discover_channel(w.target.clone(), ctx.clone(), self.discover_tx.clone());
+                self.scan_channel(i, ctx);
             }
         }
+    }
+
+    fn scan_channel(&mut self, idx: usize, ctx: &egui::Context) {
+        let Some(w) = self.channels.get_mut(idx) else {
+            return;
+        };
+        if w.scanning {
+            return;
+        }
+        w.scanning = true;
+        w.last_scan = Some(Instant::now());
+        source::discover_channel(w.target.clone(), ctx.clone(), self.discover_tx.clone());
     }
 
     /// Adds newly found streams, drops ones the channel no longer lists.
@@ -527,10 +552,11 @@ impl ModApp {
                     }
                 }
                 SourceEvent::Message(m) => self.on_message(m),
-                SourceEvent::Deleted(id) => self.mark_deleted(|m| m.id == id),
+                SourceEvent::Deleted(id) => self.mark_deleted(|m| m.source == sid && m.id == id),
                 SourceEvent::DeletedByAuthor(ch) => {
                     self.mark_deleted(|m| m.source == sid && m.channel_id == ch)
                 }
+                SourceEvent::Cleared => self.mark_deleted(|m| m.source == sid),
                 SourceEvent::Ended { reason, error } => {
                     let st = &mut self.streams[idx];
                     st.handle = None;
@@ -651,6 +677,9 @@ impl ModApp {
         } else {
             m.channel_id.clone()
         };
+        if self.names_checked.len() >= MAX_NAMES_CHECKED {
+            self.names_checked.clear();
+        }
         let key = (m.source, who.clone(), m.author.clone());
         let first_time = self.names_checked.insert(key);
         let mut hits = Vec::new();
@@ -716,6 +745,82 @@ impl ModApp {
         }
     }
 
+    /// Snapshots the target user's recent messages on this stream right when a
+    /// mod action is sent, before the platform wipes them.
+    fn record_mod_action(
+        &mut self,
+        key: (u64, String),
+        action: String,
+        reason: String,
+        m: &ChatMsg,
+    ) {
+        if !self.cfg.log_mod_actions {
+            return;
+        }
+        let stream = self
+            .stream_index(m.source)
+            .map(|i| {
+                let st = &self.streams[i];
+                if st.video_id.is_empty() {
+                    st.label.clone()
+                } else {
+                    format!("{} ({})", st.label, st.video_id)
+                }
+            })
+            .unwrap_or_default();
+        let same_user = |c: &ChatMsg| {
+            c.source == m.source
+                && if !m.channel_id.is_empty() && !c.channel_id.is_empty() {
+                    c.channel_id == m.channel_id
+                } else {
+                    c.author == m.author
+                }
+        };
+        let mut history: Vec<(String, String, bool)> = self
+            .chat
+            .iter()
+            .filter(|c| same_user(c))
+            .map(|c| (c.time.clone(), c.text.replace('\n', " "), c.id == m.id))
+            .collect();
+        if !history.iter().any(|(_, _, trig)| *trig) {
+            history.push((m.time.clone(), m.text.replace('\n', " "), true));
+        }
+        let rules: Vec<String> = m
+            .hits
+            .iter()
+            .map(|h| format!("{}:{}", h.list, h.rule))
+            .collect();
+        self.pending_mod_logs.insert(
+            key,
+            PendingModLog {
+                action,
+                stream,
+                author: m.author.clone(),
+                channel_id: m.channel_id.clone(),
+                reason: reason.trim().to_string(),
+                flags: rules.join(", "),
+                history,
+            },
+        );
+    }
+
+    fn finish_mod_log(&mut self, key: &(u64, String), outcome: Result<&str, &str>) {
+        let Some(entry) = self.pending_mod_logs.remove(key) else {
+            return;
+        };
+        if !self.cfg.log_mod_actions {
+            return;
+        }
+        let text = format_mod_log(&entry, outcome);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.paths.mod_log_file)
+        {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+
     fn mark_deleted(&mut self, pred: impl Fn(&ChatMsg) -> bool) {
         for m in self.chat.iter_mut().filter(|m| pred(m)) {
             m.deleted = true;
@@ -735,6 +840,36 @@ impl ModApp {
         // Re-check names against the edited lists.
         self.names_checked.clear();
         self.flagged_names.clear();
+    }
+
+    fn allow_username(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = self.paths.list_path(crate::filter::NAME_ALLOW_LIST);
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let folded = crate::filter::fold_name(trimmed);
+        let already = existing
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .any(|l| crate::filter::fold_name(l) == folded);
+        if !already {
+            let needs_nl = !existing.is_empty() && !existing.ends_with('\n');
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                if needs_nl {
+                    let _ = f.write_all(b"\n");
+                }
+                let _ = f.write_all(format!("{trimmed}\n").as_bytes());
+            }
+        }
+        for m in &mut self.chat {
+            if crate::filter::fold_name(&m.author) == folded {
+                m.name_flagged = false;
+            }
+        }
+        self.reload_filters();
     }
 
     fn unreviewed_count(&self) -> usize {
@@ -843,20 +978,54 @@ impl ModApp {
                 });
             });
         });
-        if !self.channels.is_empty() {
+        if !self.channels.is_empty() || !self.streams.is_empty() {
             ui.add_space(2.0);
-            self.channel_chips(ui);
-        }
-        if !self.streams.is_empty() {
-            ui.add_space(2.0);
-            self.stream_chips(ui);
+            let live = self
+                .streams
+                .iter()
+                .filter(|s| s.conn == ConnState::Live)
+                .count();
+            let toggle_text = if self.cfg.collapse_streams {
+                format!(
+                    "+ Streams ({live}/{} live · {} channels)",
+                    self.streams.len(),
+                    self.channels.len()
+                )
+            } else {
+                "- Hide streams".to_string()
+            };
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(RichText::new(toggle_text).color(DIM))
+                    .on_hover_text("Collapse or expand the channels and streams section")
+                    .clicked()
+                {
+                    self.cfg.collapse_streams = !self.cfg.collapse_streams;
+                }
+            });
+            if !self.cfg.collapse_streams {
+                egui::ScrollArea::vertical()
+                    .id_salt("streams_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        if !self.channels.is_empty() {
+                            self.channel_chips(ui);
+                        }
+                        if !self.streams.is_empty() {
+                            if !self.channels.is_empty() {
+                                ui.add_space(2.0);
+                            }
+                            self.stream_chips(ui);
+                        }
+                    });
+            }
         }
     }
 
     /// One chip per watched channel: name, live/upcoming counts, rescan, stop watching.
     fn channel_chips(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut rescan = false;
+        let mut rescan = None;
         let mut remove = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Channels:").small().color(DIM));
@@ -888,7 +1057,7 @@ impl ModApp {
                         .on_hover_text("Check for new streams now")
                         .clicked()
                     {
-                        rescan = true;
+                        rescan = Some(i);
                     }
                     if ui
                         .small_button("✖")
@@ -900,8 +1069,8 @@ impl ModApp {
                 });
             }
         });
-        if rescan {
-            self.scan_channels(&ctx, true);
+        if let Some(i) = rescan {
+            self.scan_channel(i, &ctx);
         }
         if let Some(i) = remove {
             self.unwatch_channel(i);
@@ -995,6 +1164,8 @@ impl ModApp {
                     self.row_heights.clear();
                 }
                 ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+                ui.checkbox(&mut self.cfg.show_mod_buttons, "Mod tools")
+                    .on_hover_text("Show or hide the 🗑 ⏱ 🔨 buttons on each chat message");
             });
         });
         ui.separator();
@@ -1050,6 +1221,7 @@ impl ModApp {
 
         let mut actions = Vec::new();
         let mut toggle = None;
+        let mut allow_name: Option<(usize, String)> = None;
         let view = self.row_view();
         egui::ScrollArea::vertical()
             .id_salt("flag_scroll")
@@ -1101,6 +1273,14 @@ impl ModApp {
                             if ui.small_button("Copy name").clicked() {
                                 actions.push(RowAction::Copy(f.msg.author.clone()));
                             }
+                            if f.name_only
+                                && ui
+                                    .small_button("✔ Allow name")
+                                    .on_hover_text("Add this username to names_ok.txt so it won't be flagged again")
+                                    .clicked()
+                            {
+                                allow_name = Some((i, f.msg.author.clone()));
+                            }
                             if can_delete(&f.msg)
                                 && ui
                                     .small_button(RichText::new("🗑 Delete").color(FLAG_ACCENT))
@@ -1145,6 +1325,12 @@ impl ModApp {
             });
         if let Some(i) = toggle {
             self.flagged[i].reviewed = !self.flagged[i].reviewed;
+        }
+        if let Some((i, name)) = allow_name {
+            self.allow_username(&name);
+            if let Some(entry) = self.flagged.get_mut(i) {
+                entry.reviewed = true;
+            }
         }
         self.note_drawn(view);
         self.apply_actions(ui.ctx(), actions);
@@ -1198,10 +1384,28 @@ impl ModApp {
             match a {
                 RowAction::Copy(s) => ctx.copy_text(s),
                 RowAction::Open(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
-                RowAction::Delete(source, id) => self.confirm_delete = Some((source, id)),
+                RowAction::Delete(source, id) => {
+                    let key = (source, id);
+                    if !self.cfg.confirm_delete
+                        && let Some(m) = self.find_message(&key).cloned()
+                        && self.can_send_delete(&m)
+                    {
+                        self.send_delete(&m, ctx);
+                    } else {
+                        self.confirm_delete = Some(key);
+                    }
+                }
                 RowAction::YtMenu(source, id) => self.open_yt_menu((source, id), ctx),
                 RowAction::Punish(source, id, kind) => self.open_punish((source, id), kind, ctx),
             }
+        }
+    }
+
+    fn can_send_delete(&self, m: &ChatMsg) -> bool {
+        if m.room_id.is_some() {
+            self.twitch_auth.is_some()
+        } else {
+            self.yt_auth.is_some() && m.yt_menu.is_some()
         }
     }
 
@@ -1213,7 +1417,12 @@ impl ModApp {
                 .color(DIM),
         );
         ui.horizontal(|ui| {
-            ui.label("Client ID");
+            setting_label(
+                ui,
+                "Client ID",
+                "From dev.twitch.tv/console → Register Your Application (Client Type: Public). \
+                 No client secret is needed.",
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut self.cfg.twitch_client_id)
                     .hint_text("from dev.twitch.tv → Your Console → Applications")
@@ -1361,6 +1570,10 @@ impl ModApp {
                     }
                 }
                 ModEvent::ActionDone { key, result } => {
+                    match &result {
+                        Ok(t) => self.finish_mod_log(&key, Ok(t.as_str())),
+                        Err(e) => self.finish_mod_log(&key, Err(e.as_str())),
+                    }
                     let status = match result {
                         Ok(t) => ModStatus::Info(t),
                         Err(e) => ModStatus::Failed(e),
@@ -1372,6 +1585,10 @@ impl ModApp {
                     is_delete,
                     result,
                 } => {
+                    match &result {
+                        Ok(t) => self.finish_mod_log(&key, Ok(t.as_str())),
+                        Err(e) => self.finish_mod_log(&key, Err(e.as_str())),
+                    }
                     if is_delete {
                         let failed = result.as_ref().err().cloned();
                         self.for_message(&key, |m| match &failed {
@@ -1396,6 +1613,10 @@ impl ModApp {
                     }
                 }
                 ModEvent::DeleteDone { key, result } => {
+                    match &result {
+                        Ok(()) => self.finish_mod_log(&key, Ok("deleted")),
+                        Err(e) => self.finish_mod_log(&key, Err(e.as_str())),
+                    }
                     let status = match result {
                         // Twitch confirms with a CLEARMSG in chat, which strikes the
                         // message through; mark it now so the UI doesn't lag behind.
@@ -1521,6 +1742,7 @@ impl ModApp {
     fn send_delete(&mut self, m: &ChatMsg, ctx: &egui::Context) {
         if let (Some(auth), Some(params)) = (self.yt_auth.clone(), m.yt_menu.clone()) {
             let key = (m.source, m.id.clone());
+            self.record_mod_action(key.clone(), "DELETE".into(), String::new(), m);
             self.for_message(&key, |x| x.mod_status = ModStatus::Deleting);
             let wake = ctx.clone();
             yt_mod::delete_message(auth.cookies, params, key, self.mod_tx.clone(), move || {
@@ -1532,6 +1754,7 @@ impl ModApp {
             return;
         };
         let key = (m.source, m.id.clone());
+        self.record_mod_action(key.clone(), "DELETE".into(), String::new(), m);
         self.for_message(&key, |x| x.mod_status = ModStatus::Deleting);
         let wake = ctx.clone();
         moderation::delete_twitch_message(
@@ -1567,6 +1790,7 @@ impl ModApp {
                         self.yt_auth = None;
                         self.paths.save_youtube_auth(None);
                         self.yt_status = None;
+                        yt_mod::clear_session_cache();
                     }
                 });
                 ui.label(
@@ -1576,38 +1800,75 @@ impl ModApp {
                 );
             }
             None => {
-                ui.collapsing("How to get your cookie", |ui| {
+                let ctx = ui.ctx().clone();
+                ui.horizontal(|ui| {
+                    let has_ff = !self.ff_profiles.is_empty();
+                    let can_grab = has_ff && !self.yt_checking;
+                    if ui
+                        .add_enabled(can_grab, egui::Button::new("Grab from Firefox"))
+                        .on_hover_text(
+                            "Reads your youtube.com login cookies straight from Firefox. \
+                             Make sure you're signed in to YouTube in Firefox first.",
+                        )
+                        .on_disabled_hover_text("No Firefox profile found on this PC.")
+                        .clicked()
+                    {
+                        let profile = self.ff_profiles[self.ff_selected].path.clone();
+                        match crate::firefox_cookies::read_youtube_cookies(&profile) {
+                            Ok(cookies) => {
+                                self.yt_checking = true;
+                                self.yt_status =
+                                    Some("Checking Firefox cookie with YouTube…".into());
+                                let wake = ctx.clone();
+                                yt_mod::check_login(cookies, self.mod_tx.clone(), move || {
+                                    wake.request_repaint()
+                                });
+                            }
+                            Err(e) => self.yt_status = Some(e),
+                        }
+                    }
+                    if self.ff_profiles.len() > 1 {
+                        let current = self.ff_profiles[self.ff_selected].name.clone();
+                        egui::ComboBox::from_id_salt("ff_profile")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (i, p) in self.ff_profiles.iter().enumerate() {
+                                    ui.selectable_value(&mut self.ff_selected, i, &p.name);
+                                }
+                            });
+                    }
+                });
+                ui.collapsing("Or paste a cookie by hand (Chrome / Edge)", |ui| {
                     for step in [
                         "1. In Chrome or Edge, open youtube.com and make sure you're logged in as the account that mods.",
-                        "2. Press F12, open the Network tab, then press F5 to reload.",
+                        "2. Press F12, open the Network tab, tick Disable cache, then press Ctrl+Shift+R.",
                         "3. Click the first row (www.youtube.com) and find Request Headers → cookie.",
                         "4. Right-click the cookie value → Copy value, and paste it below.",
                         "This is your Google login: it's saved only on this PC (youtube_login.json). Never share it.",
                     ] {
                         ui.label(RichText::new(step).small());
                     }
-                });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.yt_cookie_input)
-                        .password(true)
-                        .hint_text("paste cookie value here")
-                        .desired_width(f32::INFINITY),
-                );
-                let ctx = ui.ctx().clone();
-                let ready = !self.yt_checking && !self.yt_cookie_input.trim().is_empty();
-                if ui
-                    .add_enabled(ready, egui::Button::new("Log in with this cookie"))
-                    .clicked()
-                {
-                    self.yt_checking = true;
-                    self.yt_status = Some("Checking with YouTube…".into());
-                    let wake = ctx.clone();
-                    yt_mod::check_login(
-                        self.yt_cookie_input.trim().to_string(),
-                        self.mod_tx.clone(),
-                        move || wake.request_repaint(),
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.yt_cookie_input)
+                            .password(true)
+                            .hint_text("paste cookie value here")
+                            .desired_width(f32::INFINITY),
                     );
-                }
+                    let ready = !self.yt_checking && !self.yt_cookie_input.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Log in with this cookie"))
+                        .clicked()
+                    {
+                        self.yt_checking = true;
+                        self.yt_status = Some("Checking with YouTube…".into());
+                        let wake = ctx.clone();
+                        yt_mod::check_login(
+                            self.yt_cookie_input.trim().to_string(),
+                            self.mod_tx.clone(),
+                            move || wake.request_repaint(),
+                        );
+                    }
+                });
             }
         }
         if let Some(s) = &self.yt_status {
@@ -1772,6 +2033,9 @@ impl ModApp {
             Some(true) => {
                 self.confirm_action = None;
                 if let Some(auth) = self.yt_auth.clone() {
+                    if let Some(m) = self.find_message(&p.key).cloned() {
+                        self.record_mod_action(p.key.clone(), p.what.clone(), String::new(), &m);
+                    }
                     if p.is_delete {
                         self.for_message(&p.key, |x| x.mod_status = ModStatus::Deleting);
                     }
@@ -1799,6 +2063,62 @@ impl ModApp {
         let Some(m) = self.find_message(&key).cloned() else {
             return;
         };
+        let needs_confirm = match kind {
+            Punish::Timeout => self.cfg.confirm_timeout,
+            Punish::Ban => self.cfg.confirm_ban,
+        };
+        if !needs_confirm {
+            let busy = match kind {
+                Punish::Timeout => "timing out…",
+                Punish::Ban => "banning…",
+            };
+            if let (Some(room), Some(auth)) = (m.room_id.clone(), self.twitch_auth.clone())
+                && auth.can_ban()
+            {
+                let secs = (kind == Punish::Timeout).then_some(self.cfg.twitch_timeout_secs);
+                let action = match secs {
+                    Some(s) => format!("TIMEOUT {}", moderation::human_duration(s)),
+                    None => "BAN".into(),
+                };
+                self.record_mod_action(key.clone(), action, String::new(), &m);
+                self.for_message(&key, |x| x.mod_status = ModStatus::Busy(busy.into()));
+                let wake = ctx.clone();
+                moderation::twitch_ban(
+                    self.cfg.twitch_client_id.trim().to_string(),
+                    auth,
+                    room,
+                    m.channel_id.clone(),
+                    secs,
+                    String::new(),
+                    key,
+                    self.mod_tx.clone(),
+                    move || wake.request_repaint(),
+                );
+                return;
+            }
+            if m.room_id.is_none()
+                && let (Some(auth), Some(params)) = (self.yt_auth.clone(), m.yt_menu.clone())
+            {
+                let action = if kind == Punish::Ban {
+                    "BAN"
+                } else {
+                    "TIMEOUT"
+                }
+                .into();
+                self.record_mod_action(key.clone(), action, String::new(), &m);
+                self.for_message(&key, |x| x.mod_status = ModStatus::Busy(busy.into()));
+                let wake = ctx.clone();
+                yt_mod::punish_user(
+                    auth.cookies,
+                    params,
+                    kind == Punish::Ban,
+                    key,
+                    self.mod_tx.clone(),
+                    move || wake.request_repaint(),
+                );
+                return;
+            }
+        }
         let twitch = m.room_id.clone().map(|r| (r, m.channel_id.clone()));
         let mut view = PunishView {
             key: key.clone(),
@@ -1964,8 +2284,15 @@ impl ModApp {
             let Some(auth) = self.twitch_auth.clone() else {
                 return;
             };
-            self.for_message(&p.key, |m| m.mod_status = ModStatus::Busy(busy.into()));
             let secs = (p.kind == Punish::Timeout).then_some(self.cfg.twitch_timeout_secs);
+            if let Some(m) = self.find_message(&p.key).cloned() {
+                let action = match secs {
+                    Some(s) => format!("TIMEOUT {}", moderation::human_duration(s)),
+                    None => "BAN".into(),
+                };
+                self.record_mod_action(p.key.clone(), action, p.reason.clone(), &m);
+            }
+            self.for_message(&p.key, |m| m.mod_status = ModStatus::Busy(busy.into()));
             moderation::twitch_ban(
                 self.cfg.twitch_client_id.trim().to_string(),
                 auth,
@@ -1986,6 +2313,14 @@ impl ModApp {
             else {
                 return;
             };
+            if let Some(m) = self.find_message(&p.key).cloned() {
+                let label = if item.actions.len() > 1 {
+                    format!("{}: {}", item.label, action.label)
+                } else {
+                    item.label.clone()
+                };
+                self.record_mod_action(p.key.clone(), label, p.reason.clone(), &m);
+            }
             self.for_message(&p.key, |m| m.mod_status = ModStatus::Busy(busy.into()));
             yt_mod::run_action(
                 auth.cookies,
@@ -2027,13 +2362,20 @@ impl ModApp {
         let mut open = self.show_settings;
         egui::Window::new("Settings")
             .open(&mut open)
+            .vscroll(true)
+            .max_height(ctx.content_rect().height().max(300.0) - 80.0)
             .resizable(false)
             .show(ctx, |ui| {
                 egui::Grid::new("settings_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("YouTube API key");
+                        setting_label(
+                            ui,
+                            "YouTube API key",
+                            "Only needed if you switch the top-left dropdown to \"YouTube: API\". \
+                             Leave blank for the default InnerTube reader.",
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.cfg.api_key)
                                 .password(true)
@@ -2041,31 +2383,47 @@ impl ModApp {
                         );
                         ui.end_row();
 
-                        ui.label("Chat refresh (ms)");
-                    ui.add(
-                        egui::DragValue::new(&mut self.cfg.innertube_poll_ms)
-                            .range(250..=5000)
-                            .speed(50),
-                    )
-                    .on_hover_text("InnerTube only. How often to check for new messages. Takes effect on reconnect.");
-                    ui.end_row();
-
-                    ui.label("API min poll (sec)");
-                        ui.add(egui::DragValue::new(&mut self.cfg.api_min_poll_secs).range(1..=60))
-                            .on_hover_text(
-                                "Each API poll costs ~5 quota units. Default quota is 10,000/day.",
-                            );
+                        setting_label(
+                            ui,
+                            "Chat refresh (ms)",
+                            "InnerTube only. How often to check YouTube for new messages, in \
+                             milliseconds. Lower feels faster; takes effect on reconnect.",
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.cfg.innertube_poll_ms)
+                                .range(250..=5000)
+                                .speed(50),
+                        );
                         ui.end_row();
 
-                        ui.label("Flag sound");
+                        setting_label(
+                            ui,
+                            "API min poll (sec)",
+                            "YouTube API mode only. Minimum seconds between polls. Each poll \
+                             costs ~5 quota units out of Google's 10,000/day free quota.",
+                        );
+                        ui.add(egui::DragValue::new(&mut self.cfg.api_min_poll_secs).range(1..=60));
+                        ui.end_row();
+
+                        setting_label(
+                            ui,
+                            "Flag sound",
+                            "Play an alert ping when a message or username is flagged. \
+                             Bursts are limited to one ping every 1.5 seconds.",
+                        );
                         ui.checkbox(&mut self.cfg.sound_enabled, "Play sound on flag");
                         ui.end_row();
 
-                        ui.label("Custom sound file");
+                        setting_label(
+                            ui,
+                            "Custom sound file",
+                            "Path to your own .wav file to play instead of the built-in ping. \
+                             Leave blank to use the built-in two-tone ping.",
+                        );
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.cfg.sound_file)
-                                    .hint_text("blank = system sound (.wav/.oga)")
+                                    .hint_text("blank = built-in ping (.wav)")
                                     .desired_width(220.0),
                             );
                             if ui.button("Test").clicked() {
@@ -2074,41 +2432,61 @@ impl ModApp {
                         });
                         ui.end_row();
 
-                        ui.label("Channel rescan");
+                        setting_label(
+                            ui,
+                            "Channel rescan",
+                            "How often watched YouTube channels (@channel) are checked for \
+                             newly started, scheduled, or ended streams.",
+                        );
                         ui.add(
                             egui::DragValue::new(&mut self.cfg.channel_rescan_secs)
                                 .range(30..=900)
                                 .suffix(" s"),
-                        )
-                        .on_hover_text("How often watched channels are checked for new or ended streams.");
+                        );
                         ui.end_row();
 
-                        ui.label("Emotes");
-                        ui.checkbox(&mut self.cfg.show_emotes, "Show emoji and channel emotes as images");
+                        setting_label(
+                            ui,
+                            "Emotes",
+                            "Render Twitch, 7TV, BTTV, FFZ, and YouTube emotes as images. \
+                             Turning this off shows text shortcuts instead and uses less memory.",
+                        );
+                        ui.checkbox(
+                            &mut self.cfg.show_emotes,
+                            "Show emoji and channel emotes as images",
+                        );
                         ui.end_row();
 
-                        ui.label("Spelled-out words");
+                        setting_label(
+                            ui,
+                            "Spelled-out words",
+                            &format!(
+                                "Catches people sneaking past word lists by typing one or two \
+                                 letters per message (e.g. x / y / z). Joins tiny messages \
+                                 (up to {} letters) from the same person within {}s.",
+                                crate::spelled::MAX_FRAGMENT_LETTERS,
+                                crate::spelled::SPELL_WINDOW.as_secs()
+                            ),
+                        );
                         ui.checkbox(
                             &mut self.cfg.catch_spelled,
                             "Catch words typed a letter or two per message",
-                        )
-                        .on_hover_text(format!(
-                            "Joins each person's tiny messages (up to {} letters) from the last {}s \
-                             and checks them against your word lists.",
-                            crate::spelled::MAX_FRAGMENT_LETTERS,
-                            crate::spelled::SPELL_WINDOW.as_secs()
-                        ));
+                        );
                         ui.end_row();
 
-                        ui.label("Repeated messages");
+                        setting_label(
+                            ui,
+                            "Repeated messages",
+                            &format!(
+                                "Flags one person sending the same message over and over, even \
+                                 with different caps, punctuation, or stretched letters. Short \
+                                 replies under {} letters (lol, gg) and emote-only messages \
+                                 are ignored.",
+                                crate::repeats::MIN_LETTERS
+                            ),
+                        );
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.cfg.catch_repeats, "Same person")
-                                .on_hover_text(format!(
-                                    "Flags someone sending the same message over and over, \
-                                     even with different caps, punctuation or stretched letters. \
-                                     Messages under {} letters (lol, gg) are ignored.",
-                                    crate::repeats::MIN_LETTERS
-                                ));
+                            ui.checkbox(&mut self.cfg.catch_repeats, "Same person");
                             ui.add_enabled(
                                 self.cfg.catch_repeats,
                                 egui::DragValue::new(&mut self.cfg.repeat_count)
@@ -2125,13 +2503,15 @@ impl ModApp {
                         });
                         ui.end_row();
 
-                        ui.label("Copy-paste raids");
+                        setting_label(
+                            ui,
+                            "Copy-paste raids",
+                            "Flags when several different people post the same message within \
+                             a short window — the usual pattern of spam-bot raids. Raise the \
+                             count if normal chat hype triggers it.",
+                        );
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.cfg.catch_raids, "Many people")
-                                .on_hover_text(
-                                    "Flags lots of different people posting the same message \
-                                     at once, the usual pattern of spam bots.",
-                                );
+                            ui.checkbox(&mut self.cfg.catch_raids, "Many people");
                             ui.add_enabled(
                                 self.cfg.catch_raids,
                                 egui::DragValue::new(&mut self.cfg.raid_count)
@@ -2148,14 +2528,24 @@ impl ModApp {
                         });
                         ui.end_row();
 
-                        ui.label("Exemptions");
+                        setting_label(
+                            ui,
+                            "Exemptions",
+                            "Skip filter and spam checks for channel moderators. The channel \
+                             owner / broadcaster is always exempt.",
+                        );
                         ui.checkbox(
                             &mut self.cfg.ignore_mods,
                             "Don't flag moderators (owner is never flagged)",
                         );
                         ui.end_row();
 
-                        ui.label("Chat history");
+                        setting_label(
+                            ui,
+                            "Chat history",
+                            "Maximum number of messages kept in the Chat pane before older \
+                             ones scroll off and are dropped from memory.",
+                        );
                         ui.add(
                             egui::DragValue::new(&mut self.cfg.max_messages)
                                 .range(100..=20_000)
@@ -2163,18 +2553,65 @@ impl ModApp {
                         );
                         ui.end_row();
 
-                        ui.label("Log");
+                        setting_label(
+                            ui,
+                            "Flag log",
+                            "Save a copy of every flagged message (with time, author, and \
+                             matched rule) to flagged.log in the data folder.",
+                        );
                         ui.checkbox(
                             &mut self.cfg.log_flagged,
                             "Append flagged messages to flagged.log",
                         );
                         ui.end_row();
 
-                        ui.label("Mod buttons");
+                        setting_label(
+                            ui,
+                            "Mod action log",
+                            "Record every delete, timeout, and ban you take in mod_actions.log, \
+                             along with the user's recent messages from chat as receipts.",
+                        );
+                        ui.checkbox(
+                            &mut self.cfg.log_mod_actions,
+                            "Log mod actions & user history to mod_actions.log",
+                        );
+                        ui.end_row();
+
+                        setting_label(
+                            ui,
+                            "Mod buttons",
+                            "Show small Delete, Timeout, and Ban icons at the start of each \
+                             chatter's message. You can also toggle this right above the chat \
+                             or right-click any name.",
+                        );
                         ui.checkbox(
                             &mut self.cfg.show_mod_buttons,
                             "Show 🗑 ⏱ 🔨 on every chat message",
                         );
+                        ui.end_row();
+
+                        setting_label(
+                            ui,
+                            "Confirm actions",
+                            "Ask before running Delete, Timeout, or Ban. Uncheck to act \
+                             immediately on click (Twitch timeouts use your last-picked \
+                             duration; YouTube runs the default option). Still prompts if \
+                             you aren't logged in.",
+                        );
+                        ui.horizontal(|ui| {
+                            let mut all = self.cfg.confirm_delete
+                                && self.cfg.confirm_timeout
+                                && self.cfg.confirm_ban;
+                            if ui.checkbox(&mut all, "All").changed() {
+                                self.cfg.confirm_delete = all;
+                                self.cfg.confirm_timeout = all;
+                                self.cfg.confirm_ban = all;
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.cfg.confirm_delete, "Delete");
+                            ui.checkbox(&mut self.cfg.confirm_timeout, "Timeout");
+                            ui.checkbox(&mut self.cfg.confirm_ban, "Ban");
+                        });
                         ui.end_row();
                     });
                 ui.separator();
@@ -2187,9 +2624,21 @@ impl ModApp {
                         .small()
                         .color(DIM),
                 );
-                if ui.button("Open data folder").clicked() {
-                    open_path(&self.paths.dir);
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Open data folder").clicked() {
+                        open_path(&self.paths.dir);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.paths.mod_log_file.exists(),
+                            egui::Button::new("Open mod_actions.log"),
+                        )
+                        .on_disabled_hover_text("No moderation actions have been logged yet.")
+                        .clicked()
+                    {
+                        open_path(&self.paths.mod_log_file);
+                    }
+                });
             });
         self.show_settings = open;
     }
@@ -2201,11 +2650,20 @@ impl ModApp {
         let mut edit = None;
         egui::Window::new("Word lists")
             .open(&mut open)
+            .vscroll(true)
+            .max_height(ctx.content_rect().height().max(300.0) - 80.0)
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Reload from disk").clicked() {
                         self.reload_filters();
+                    }
+                    if ui
+                        .button("Edit allowed names")
+                        .on_hover_text("Edit names_ok.txt (usernames exempt from word-list checks)")
+                        .clicked()
+                    {
+                        edit = Some(crate::filter::NAME_ALLOW_LIST.to_string());
                     }
                     if ui.button("Open lists folder").clicked() {
                         open_path(&self.paths.lists_dir);
@@ -2424,6 +2882,46 @@ impl ModApp {
     }
 }
 
+/// Settings row label with a small circular `?` bubble; hovering either shows `tip`.
+fn setting_label(ui: &mut egui::Ui, label: &str, tip: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(label).on_hover_text(tip);
+        help_bubble(ui, tip);
+    });
+}
+
+fn help_bubble(ui: &mut egui::Ui, tip: &str) {
+    let size = egui::vec2(15.0, 15.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let hovered = resp.hovered();
+    let bg = if hovered {
+        Color32::from_gray(95)
+    } else {
+        Color32::from_gray(55)
+    };
+    let fg = if hovered {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(195)
+    };
+    let p = ui.painter();
+    p.circle_filled(rect.center(), 7.5, bg);
+    p.circle_stroke(
+        rect.center(),
+        7.5,
+        egui::Stroke::new(1.0, Color32::from_gray(105)),
+    );
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "?",
+        egui::FontId::proportional(10.5),
+        fg,
+    );
+    resp.on_hover_text(tip);
+}
+
 /// A framed chip in a wrapping row. egui can't know a framed group's width before
 /// laying it out, so it would run off the edge; reuse last frame's width to
 /// start a new line when the chip won't fit.
@@ -2501,6 +2999,50 @@ struct YtMenuView {
     items: Option<Result<Vec<MenuItem>, String>>,
     /// Result of the last action run from this window.
     note: Option<Result<String, String>>,
+}
+
+#[derive(Clone)]
+struct PendingModLog {
+    action: String,
+    stream: String,
+    author: String,
+    channel_id: String,
+    reason: String,
+    flags: String,
+    /// (time, message text, is_triggering_message)
+    history: Vec<(String, String, bool)>,
+}
+
+fn format_mod_log(e: &PendingModLog, outcome: Result<&str, &str>) -> String {
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let status = match outcome {
+        Ok(s) if !s.is_empty() => format!("OK ({s})"),
+        Ok(_) => "OK".into(),
+        Err(err) => format!("FAILED ({err})"),
+    };
+    let who = if e.channel_id.is_empty() {
+        e.author.clone()
+    } else {
+        format!("{} ({})", e.author, e.channel_id)
+    };
+    let mut out = format!("[{ts}] {} | {} | {who} | {status}\n", e.action, e.stream);
+    if !e.reason.is_empty() {
+        out.push_str(&format!("  reason: {}\n", e.reason));
+    }
+    if !e.flags.is_empty() {
+        out.push_str(&format!("  flags: {}\n", e.flags));
+    }
+    out.push_str(&format!(
+        "  messages from {} ({}):\n",
+        e.author,
+        e.history.len()
+    ));
+    for (t, text, trigger) in &e.history {
+        let mark = if *trigger { ">" } else { " " };
+        out.push_str(&format!("  {mark} [{t}] {text}\n"));
+    }
+    out.push('\n');
+    out
 }
 
 #[derive(Clone)]
@@ -2727,6 +3269,42 @@ pub fn animatable_uri(url: &str) -> String {
     format!("{url}{sep}anim=.gif")
 }
 
+/// Adds a system CJK/fullwidth font as a fallback so Japanese/Korean/Chinese
+/// names and brackets like 【】 render instead of □ boxes.
+fn install_fallback_fonts(ctx: &egui::Context) {
+    #[cfg(windows)]
+    let candidates = [
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\malgun.ttf",
+    ];
+    #[cfg(not(windows))]
+    let candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    ];
+    let Some(bytes) = candidates.iter().find_map(|p| fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "cjk_fallback".into(),
+        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("cjk_fallback".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn open_path(path: &std::path::Path) {
     #[cfg(windows)]
     let prog = "explorer";
@@ -2796,5 +3374,35 @@ impl eframe::App for ModApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.disconnect_all();
         self.paths.save_config(&self.cfg);
+    }
+}
+
+#[cfg(test)]
+mod mod_log_tests {
+    use super::*;
+
+    #[test]
+    fn formats_mod_action_with_user_history() {
+        let entry = PendingModLog {
+            action: "TIMEOUT 10 min".into(),
+            stream: "pippa (Twitch) (#pippa)".into(),
+            author: "BadUser".into(),
+            channel_id: "12345".into(),
+            reason: "spamming chat".into(),
+            flags: "spam detection:repeated 3× in 15s".into(),
+            history: vec![
+                ("12:00:01".into(), "first msg".into(), false),
+                ("12:00:05".into(), "bad msg".into(), true),
+            ],
+        };
+        let out = format_mod_log(&entry, Ok("timed out 10 min"));
+        assert!(out.contains(
+            "TIMEOUT 10 min | pippa (Twitch) (#pippa) | BadUser (12345) | OK (timed out 10 min)"
+        ));
+        assert!(out.contains("  reason: spamming chat"));
+        assert!(out.contains("  flags: spam detection:repeated 3× in 15s"));
+        assert!(out.contains("  messages from BadUser (2):"));
+        assert!(out.contains("    [12:00:01] first msg"));
+        assert!(out.contains("  > [12:00:05] bad msg"));
     }
 }

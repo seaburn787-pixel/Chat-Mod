@@ -9,11 +9,15 @@ use crate::moderation::ModEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ORIGIN: &str = "https://www.youtube.com";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+/// Reuse the scraped homepage session for this long instead of downloading
+/// youtube.com on every moderation click.
+const SESSION_TTL: Duration = Duration::from_secs(20 * 60);
 
 /// Saved YouTube login: the browser's Cookie header, pasted by the user.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -69,7 +73,7 @@ impl MenuItem {
 }
 
 /// Values from the logged-in page that every request has to repeat.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Session {
     api_key: String,
     client_version: String,
@@ -79,11 +83,30 @@ struct Session {
     user_session: Option<String>,
 }
 
+struct CachedSession {
+    cookie_key: String,
+    session: Session,
+    fetched_at: Instant,
+}
+
+fn session_cache() -> &'static Mutex<Option<CachedSession>> {
+    static CACHE: OnceLock<Mutex<Option<CachedSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drops any cached homepage session (e.g. on logout or auth error).
+pub fn clear_session_cache() {
+    if let Ok(mut guard) = session_cache().lock() {
+        *guard = None;
+    }
+}
+
 struct Client {
     http: ureq::Agent,
     jar: Vec<(String, String)>,
     jar_changed: bool,
     session: Session,
+    session_was_cached: bool,
 }
 
 impl Client {
@@ -108,7 +131,15 @@ impl Client {
             jar,
             jar_changed: false,
             session: Session::default(),
+            session_was_cached: false,
         })
+    }
+
+    fn cookie_key(&self) -> String {
+        self.cookie("SAPISID")
+            .or_else(|| self.cookie("__Secure-3PAPISID"))
+            .unwrap_or_default()
+            .to_string()
     }
 
     fn cookie(&self, name: &str) -> Option<&str> {
@@ -153,8 +184,25 @@ impl Client {
         }
     }
 
+    /// Reuses a recently scraped homepage session if it matches these cookies;
+    /// otherwise fetches youtube.com once and caches it.
+    fn ensure_session(&mut self) -> Result<(), String> {
+        let key = self.cookie_key();
+        if let Ok(guard) = session_cache().lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.cookie_key == key
+            && cached.fetched_at.elapsed() < SESSION_TTL
+        {
+            self.session = cached.session.clone();
+            self.session_was_cached = true;
+            return Ok(());
+        }
+        self.start_session()
+    }
+
     /// Loads the logged-in home page for the per-session values.
     fn start_session(&mut self) -> Result<(), String> {
+        self.session_was_cached = false;
         let mut resp = self
             .http
             .get(ORIGIN)
@@ -171,6 +219,7 @@ impl Client {
             .read_to_string()
             .map_err(|e| format!("Network error: {e}"))?;
         if !html.contains("\"LOGGED_IN\":true") {
+            clear_session_cache();
             return Err("YouTube says this login isn't signed in. Copy a fresh cookie.".into());
         }
         let s = &mut self.session;
@@ -188,6 +237,14 @@ impl Client {
                 s.delegated.get_or_insert_with(|| first.to_string());
                 s.user_session = Some(second.to_string());
             }
+        }
+        let key = self.cookie_key();
+        if let Ok(mut guard) = session_cache().lock() {
+            *guard = Some(CachedSession {
+                cookie_key: key,
+                session: self.session.clone(),
+                fetched_at: Instant::now(),
+            });
         }
         Ok(())
     }
@@ -236,51 +293,60 @@ impl Client {
     }
 
     fn post(&mut self, path_and_query: &str, body: Value) -> Result<Value, String> {
-        let sep = if path_and_query.contains('?') {
-            '&'
-        } else {
-            '?'
-        };
-        let mut url = format!("{ORIGIN}{path_and_query}{sep}prettyPrint=false");
-        if !self.session.api_key.is_empty() {
-            url.push_str(&format!("&key={}", self.session.api_key));
+        let mut retried = false;
+        loop {
+            let sep = if path_and_query.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            let mut url = format!("{ORIGIN}{path_and_query}{sep}prettyPrint=false");
+            if !self.session.api_key.is_empty() {
+                url.push_str(&format!("&key={}", self.session.api_key));
+            }
+            let mut req = self
+                .http
+                .post(&url)
+                .header("User-Agent", UA)
+                .header("Content-Type", "application/json")
+                .header("Origin", ORIGIN)
+                .header("X-Origin", ORIGIN)
+                .header("Cookie", &self.cookie_header())
+                .header("Authorization", &self.authorization())
+                .header("X-Youtube-Client-Name", "1")
+                .header("X-Youtube-Client-Version", &self.session.client_version)
+                .header("X-Youtube-Bootstrap-Logged-In", "true")
+                .header(
+                    "X-Goog-AuthUser",
+                    self.session.session_index.as_deref().unwrap_or("0"),
+                );
+            if !self.session.visitor.is_empty() {
+                req = req.header("X-Goog-Visitor-Id", &self.session.visitor);
+            }
+            if let Some(d) = &self.session.delegated {
+                req = req.header("X-Goog-PageId", d);
+            }
+            let mut resp = req
+                .send_json(&body)
+                .map_err(|e| format!("Network error: {e}"))?;
+            self.absorb(&resp);
+            let status = resp.status().as_u16();
+            let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+            if status == 401 || status == 403 {
+                clear_session_cache();
+                if self.session_was_cached && !retried {
+                    retried = true;
+                    self.start_session()?;
+                    continue;
+                }
+                return Err("YouTube rejected the login. Paste a fresh cookie in Settings.".into());
+            }
+            if status >= 400 || v.get("error").is_some() {
+                let msg = v["error"]["message"].as_str().unwrap_or("request failed");
+                return Err(format!("YouTube error {status}: {msg}"));
+            }
+            return Ok(v);
         }
-        let mut req = self
-            .http
-            .post(&url)
-            .header("User-Agent", UA)
-            .header("Content-Type", "application/json")
-            .header("Origin", ORIGIN)
-            .header("X-Origin", ORIGIN)
-            .header("Cookie", &self.cookie_header())
-            .header("Authorization", &self.authorization())
-            .header("X-Youtube-Client-Name", "1")
-            .header("X-Youtube-Client-Version", &self.session.client_version)
-            .header("X-Youtube-Bootstrap-Logged-In", "true")
-            .header(
-                "X-Goog-AuthUser",
-                self.session.session_index.as_deref().unwrap_or("0"),
-            );
-        if !self.session.visitor.is_empty() {
-            req = req.header("X-Goog-Visitor-Id", &self.session.visitor);
-        }
-        if let Some(d) = &self.session.delegated {
-            req = req.header("X-Goog-PageId", d);
-        }
-        let mut resp = req
-            .send_json(body)
-            .map_err(|e| format!("Network error: {e}"))?;
-        self.absorb(&resp);
-        let status = resp.status().as_u16();
-        let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
-        if status == 401 || status == 403 {
-            return Err("YouTube rejected the login. Paste a fresh cookie in Settings.".into());
-        }
-        if status >= 400 || v.get("error").is_some() {
-            let msg = v["error"]["message"].as_str().unwrap_or("request failed");
-            return Err(format!("YouTube error {status}: {msg}"));
-        }
-        Ok(v)
     }
 
     fn account_name(&mut self) -> String {
@@ -369,7 +435,7 @@ pub fn fetch_menu(
         let mut client = None;
         let result = (|| {
             let c = client.insert(Client::new(&cookies)?);
-            c.start_session()?;
+            c.ensure_session()?;
             c.menu(&menu_params)
         })();
         if let Some(c) = &client {
@@ -393,7 +459,7 @@ pub fn run_action(
         let mut client = None;
         let result = (|| {
             let c = client.insert(Client::new(&cookies)?);
-            c.start_session()?;
+            c.ensure_session()?;
             c.run(&action)
         })();
         if let Some(c) = &client {
@@ -420,7 +486,7 @@ pub fn delete_message(
         let mut client = None;
         let result = (|| {
             let c = client.insert(Client::new(&cookies)?);
-            c.start_session()?;
+            c.ensure_session()?;
             let items = c.menu(&menu_params)?;
             let item = items
                 .iter()
@@ -439,6 +505,46 @@ pub fn delete_message(
         let _ = tx.send(ModEvent::YtActionDone {
             key,
             is_delete: true,
+            result,
+        });
+        wake();
+    });
+}
+
+/// Opens the ⋮ menu, finds the timeout (`ban == false`) or hide/ban (`ban == true`)
+/// item, and runs its first action directly (used when confirmation popups are off).
+pub fn punish_user(
+    cookies: String,
+    menu_params: String,
+    ban: bool,
+    key: (u64, String),
+    tx: Sender<ModEvent>,
+    wake: impl Fn() + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut client = None;
+        let result = (|| {
+            let c = client.insert(Client::new(&cookies)?);
+            c.ensure_session()?;
+            let items = c.menu(&menu_params)?;
+            let item = find_punish(&items, ban).ok_or_else(|| {
+                let what = if ban { "ban" } else { "timeout" };
+                format!("No {what} option for this message. Are you a moderator in this channel?")
+            })?;
+            let action = item.actions.first().ok_or_else(|| {
+                format!(
+                    "YouTube only allows \"{}\" on its own site for this message.",
+                    item.label
+                )
+            })?;
+            c.run(action)
+        })();
+        if let Some(c) = &client {
+            c.report_cookies(&tx);
+        }
+        let _ = tx.send(ModEvent::YtActionDone {
+            key,
+            is_delete: false,
             result,
         });
         wake();
@@ -701,5 +807,27 @@ mod tests {
     fn anonymous_empty_menu_has_no_items() {
         let v = json!({ "liveChatItemContextMenuSupportedRenderers": { "menuRenderer": { "openImmediately": true } } });
         assert!(parse_menu(&v).is_empty());
+    }
+
+    #[test]
+    fn session_cache_reuses_matching_cookie_and_clears() {
+        clear_session_cache();
+        let mut c = Client::new("SAPISID=tok1").unwrap();
+        {
+            let mut guard = session_cache().lock().unwrap();
+            *guard = Some(CachedSession {
+                cookie_key: "tok1".into(),
+                session: Session {
+                    api_key: "cached_key".into(),
+                    ..Default::default()
+                },
+                fetched_at: Instant::now(),
+            });
+        }
+        c.ensure_session().unwrap();
+        assert!(c.session_was_cached);
+        assert_eq!(c.session.api_key, "cached_key");
+        clear_session_cache();
+        assert!(session_cache().lock().unwrap().is_none());
     }
 }

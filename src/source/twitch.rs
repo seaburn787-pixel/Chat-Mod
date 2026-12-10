@@ -162,10 +162,12 @@ fn session(
                     out.send(SourceEvent::Deleted(id.to_string()));
                 }
             }
-            // With a target user: ban/timeout. Without: whole chat cleared (ignored).
+            // With a target user: ban/timeout. Without: whole chat cleared.
             "CLEARCHAT" => {
                 if let Some(uid) = msg.tag("target-user-id") {
                     out.send(SourceEvent::DeletedByAuthor(uid.to_string()));
+                } else {
+                    out.send(SourceEvent::Cleared);
                 }
             }
             _ => {}

@@ -84,6 +84,8 @@ pub enum SourceEvent {
     Deleted(String),
     /// Author was banned / timed out: the platform removes all their messages.
     DeletedByAuthor(String),
+    /// Whole chat was cleared (e.g. Twitch `/clear`).
+    Cleared,
     Ended {
         reason: String,
         error: bool,

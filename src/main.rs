@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod filter;
+mod firefox_cookies;
 mod model;
 mod moderation;
 mod repeats;
